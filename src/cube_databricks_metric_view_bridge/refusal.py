@@ -32,6 +32,17 @@ class RefusalCode(StrEnum):
     VIEW_PROJECTION_FAILED = "CUBE_VIEW_PROJECTION_FAILED"
 
 
+class WithheldCode(StrEnum):
+    """Why a view publishes without one of its members, which stays queryable in Cube."""
+
+    # Reached through a one_to_many join, or one whose condition reads no column of
+    # the joined cube; or the member reads a cube reached that way.
+    JOIN_NOT_REPRESENTABLE = "JOIN_NOT_REPRESENTABLE"
+    # On a join_path that starts at a cube other than the view's root.
+    JOIN_PATH_UNSUPPORTED = "JOIN_PATH_UNSUPPORTED"
+    SEGMENT_UNSUPPORTED = "SEGMENT_UNSUPPORTED"
+
+
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
 REPORT_FIX = "Report the view to Cube support: this is a converter limitation, not a model error."

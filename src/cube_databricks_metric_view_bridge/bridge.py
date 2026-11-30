@@ -27,9 +27,14 @@ from .view_projection import _convert_cube_view_to_ossie_with_provenance
 
 @dataclasses.dataclass(frozen=True)
 class BridgeIssue:
-    """One converter diagnostic with origin preserved for caller policy."""
+    """One converter diagnostic with origin preserved for caller policy.
 
-    origin: Literal["ossie_cube", "ossie_databricks"]
+    Origin ``bridge`` reports what ``strict_members=False`` left out: a member
+    withheld, its ``code`` a ``WithheldCode``, or metadata dropped, as
+    ``METADATA_DROPPED``.
+    """
+
+    origin: Literal["ossie_cube", "ossie_databricks", "bridge"]
     code: str
     message: str
     element: str | None = None
@@ -93,6 +98,7 @@ def convert_cube_view_to_databricks_metric_view(
     source: str | None = None,
     strict_fanout: bool = True,
     strict_multi_stage: bool = True,
+    strict_members: bool = True,
     expected_data_source: str | None = None,
     default_catalog: str | None = None,
     default_schema: str | None = None,
@@ -102,6 +108,12 @@ def convert_cube_view_to_databricks_metric_view(
     The bridge deliberately exposes its normalized Ossie artifact as part of the
     result. Embedders can validate member preservation without importing private
     implementation details from either Apache Ossie converter.
+
+    By default a selected member no Metric View can hold refuses the view. With
+    ``strict_members=False`` the rest of the view converts, and each such member is
+    reported as a ``bridge`` issue: withheld when it is a segment or sits behind a
+    join a Metric View cannot hold, dropped when it is a hierarchy or a dimension's
+    custom granularities.
     """
 
     projected, resolved_source, cube_issues, provenance = (
@@ -112,6 +124,7 @@ def convert_cube_view_to_databricks_metric_view(
             strict_fanout=strict_fanout,
             metric_view=True,
             strict_multi_stage=strict_multi_stage,
+            strict_members=strict_members,
         )
     )
     document = yaml.safe_load(projected)
@@ -179,25 +192,36 @@ def convert_cube_view_to_databricks_metric_view(
         item.dataset for item in dataset_sources if item.original_source != item.resolved_source
     }
     qualified_elements = {f"cube '{name}'" for name in qualified_datasets}
-    issues = tuple(
-        BridgeIssue(
-            origin="ossie_cube",
-            code=item.issue_type.value,
-            message=item.detail or str(item),
-            element=item.element_name,
+    issues = (
+        tuple(
+            BridgeIssue(origin="bridge", code=code, message=reason, element=element)
+            for code, element, reason in provenance.withheld
         )
-        for item in cube_issues
-        if not (
-            item.issue_type.value == "SOURCE_NOT_FULLY_QUALIFIED"
-            and item.element_name in qualified_elements
+        + tuple(
+            BridgeIssue(origin="bridge", code="METADATA_DROPPED", message=message, element=element)
+            for element, message in provenance.dropped
         )
-    ) + tuple(
-        BridgeIssue(
-            origin="ossie_databricks",
-            code="DATABRICKS_CONVERTER_WARNING",
-            message=message,
+        + tuple(
+            BridgeIssue(
+                origin="ossie_cube",
+                code=item.issue_type.value,
+                message=item.detail or str(item),
+                element=item.element_name,
+            )
+            for item in cube_issues
+            if not (
+                item.issue_type.value == "SOURCE_NOT_FULLY_QUALIFIED"
+                and item.element_name in qualified_elements
+            )
         )
-        for message in unhandled_warnings
+        + tuple(
+            BridgeIssue(
+                origin="ossie_databricks",
+                code="DATABRICKS_CONVERTER_WARNING",
+                message=message,
+            )
+            for message in unhandled_warnings
+        )
     )
     return ConversionResult(
         ossie_yaml=normalized,

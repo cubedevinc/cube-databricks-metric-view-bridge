@@ -53,7 +53,7 @@ from sqlglot import Dialect, exp, parse_one
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import TokenType
 
-from .refusal import REPORT_FIX, Refusal, RefusalCode, leave_out
+from .refusal import REPORT_FIX, Refusal, RefusalCode, WithheldCode, leave_out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -74,6 +74,10 @@ class _ProjectionProvenance:
     dataset_data_sources: dict[str, str]
     # Carrier column -> (declaring cube, joined cube, condition template).
     join_conditions: dict[str, tuple[str, str, str]]
+    # Without strict_members: (code, cube.member, reason) for each member left out.
+    withheld: tuple[tuple[str, str, str], ...] = ()
+    # Without strict_members: (cube.member, message) for metadata published without.
+    dropped: tuple[tuple[str, str], ...] = ()
 
 
 def convert_cube_view_to_ossie(
@@ -109,7 +113,13 @@ def convert_cube_view_to_ossie(
 
 
 def _convert_cube_view_to_ossie_with_provenance(
-    files, view, source=None, strict_fanout=True, metric_view=False, strict_multi_stage=True
+    files,
+    view,
+    source=None,
+    strict_fanout=True,
+    metric_view=False,
+    strict_multi_stage=True,
+    strict_members=True,
 ):
     if not isinstance(files, dict) or not files:
         raise Refusal(
@@ -141,19 +151,33 @@ def _convert_cube_view_to_ossie_with_provenance(
         )
 
     selected_view = views[view]
+    withheld, unreachable, dropped = {}, {}, []
+    if not strict_members:
+        selected_view, withheld, unreachable, dropped = _withholding_plan(
+            selected_view, view, cubes
+        )
     selected, paths, required_cubes, joins = _resolve_view(selected_view, view, cubes)
     parked = {} if strict_multi_stage else _unpublishable_measures(cubes, selected)
-    if parked:
-        if all((member.cube, member.source_name) in parked for member in selected):
+    readers = _reading_unreachable(
+        cubes, selected, parked, unreachable, path_references, plain_references
+    )
+    withheld.update(readers)
+    left_out = parked | {key: reason for key, (_, reason) in readers.items()}
+    if left_out:
+        if all((member.cube, member.source_name) in left_out for member in selected):
+            reasons = [reason for _, reason in withheld.values()] + list(parked.values())
             raise Refusal(
                 RefusalCode.VIEW_FULLY_WITHHELD,
-                f"view '{view}' has no member left to publish: " + "; ".join(parked.values()),
+                f"view '{view}' has no member left to publish: " + "; ".join(reasons),
                 f"Include at least one member with a Metric View form in view '{view}'.",
             )
-        selected_view = _excluding(selected_view, parked)
+        selected_view = _excluding(selected_view, left_out)
         selected, paths, required_cubes, joins = _resolve_view(selected_view, view, cubes)
-    if metric_view:
+    if metric_view and strict_members:
         _refuse_custom_granularities(view, cubes, selected)
+    elif metric_view:
+        cubes, without_granularities = _without_custom_granularities(cubes, selected)
+        dropped.extend(without_granularities)
 
     needed_measures = _measure_closure(
         cubes,
@@ -200,7 +224,14 @@ def _convert_cube_view_to_ossie_with_provenance(
     )
     model = load_yaml(ossie_yaml, "projected Ossie model")["semantic_model"][0]
 
-    provenance = _apply_projection(model, projected_cubes, selected, carriers, metric_view)
+    provenance = dataclasses.replace(
+        _apply_projection(model, projected_cubes, selected, carriers, metric_view),
+        withheld=tuple(
+            (code, f"{cube_name}.{member}", reason)
+            for (cube_name, member), (code, reason) in withheld.items()
+        ),
+        dropped=tuple(dropped),
+    )
     source_grain = (
         _source_grain_measures(cubes, projected_cubes, resolved_source, needed_measures)
         if metric_view and resolved_source == paths[0][0]
@@ -377,7 +408,10 @@ def _find_join(cube, own_name, target):
     return matches[0]
 
 
-def _members_from_entry(view_name, entry, cube_name, cube):
+def _members_from_entry(view_name, entry, cube_name, cube, lenient=False):
+    """The members a view entry selects; ``lenient`` returns segments and hierarchies
+    too, with their kind, where they are otherwise refused."""
+
     prefix = entry.get("prefix", False)
     if not isinstance(prefix, bool):
         raise Refusal(
@@ -500,7 +534,7 @@ def _members_from_entry(view_name, entry, cube_name, cube):
                 "Ossie-generated aggregate helper and cannot be published directly",
                 leave_out(f"measure '{cube_name}.{source_name}'"),
             )
-        if kind in ("segment", "hierarchy"):
+        if kind in ("segment", "hierarchy") and not lenient:
             raise Refusal(
                 RefusalCode.MEMBER_UNSUPPORTED,
                 f"view '{view_name}': selected {kind} '{cube_name}.{source_name}' has no "
@@ -1007,6 +1041,191 @@ def _excluding(view, measures):
             name for cube_name, name in measures if cube_name == leaf and name not in excludes
         ]
     return result
+
+
+def _withholding_plan(view, view_name, cubes):
+    """The view without what a Metric View cannot hold, and what it leaves out.
+
+    An entry whose join_path starts at another cube than the first entry's, or
+    crosses a join no Metric View join can hold, is dropped and its members
+    withheld: Cube joins a cube only for a query that reads one of its members,
+    so the view's other members keep Cube's numbers. A selected segment is
+    withheld and a hierarchy dropped. Returns the view, {(cube, member): (code,
+    reason)}, {cube: (code, why)} for the cubes only dropped entries reach, and
+    [(cube.member, message)] for the dropped hierarchies.
+    """
+
+    entries = view.get("cubes")
+    if not isinstance(entries, list):
+        return view, {}, {}, []
+    root = None
+    kept, kept_cubes, publishable = [], set(), 0
+    withheld, unreachable, dropped = {}, {}, []
+    for raw_entry in entries:
+        entry = snake_keys(raw_entry) if isinstance(raw_entry, dict) else {}
+        join_path = entry.get("join_path")
+        parts = join_path.split(".") if isinstance(join_path, str) else []
+        if not parts or not all(part in cubes for part in parts):
+            kept.append(raw_entry)  # _resolve_view refuses it, saying why.
+            publishable += 1
+            continue
+        root = root or parts[0]
+        blocked = _unholdable_hop(cubes, root, parts)
+        left_out = []
+        for member in _members_from_entry(
+            view_name, entry, parts[-1], cubes[parts[-1]], lenient=True
+        ):
+            key = (member.cube, member.source_name)
+            label = f"{member.kind} '{member.cube}.{member.source_name}'"
+            if member.kind == "hierarchy":
+                dropped.append(
+                    (
+                        f"{member.cube}.{member.source_name}",
+                        f"{label} is not published: a Databricks Metric View has no hierarchies",
+                    )
+                )
+            elif blocked:
+                withheld[key] = (blocked[0], f"{label} {blocked[1]}")
+            elif member.kind == "segment":
+                withheld[key] = (
+                    WithheldCode.SEGMENT_UNSUPPORTED.value,
+                    f"{label} has no Databricks Metric View equivalent",
+                )
+            else:
+                publishable += 1
+                continue
+            left_out.append(member.source_name)
+        if blocked:
+            for cube_name in parts[blocked[2] :]:
+                unreachable.setdefault(cube_name, blocked[:2])
+            continue
+        kept_cubes.update(parts)
+        if left_out:
+            excludes = list(raw_entry.get("excludes") or [])
+            raw_entry = {
+                **raw_entry,
+                "excludes": excludes + [name for name in left_out if name not in excludes],
+            }
+        kept.append(raw_entry)
+    if withheld and not publishable:
+        raise Refusal(
+            RefusalCode.VIEW_FULLY_WITHHELD,
+            f"view '{view_name}' has no member left to publish: "
+            + "; ".join(reason for _, reason in withheld.values()),
+            f"Include at least one member with a Metric View form in view '{view_name}'.",
+        )
+    unreachable = {
+        cube_name: why for cube_name, why in unreachable.items() if cube_name not in kept_cubes
+    }
+    return {**view, "cubes": kept}, withheld, unreachable, dropped
+
+
+def _unholdable_hop(cubes, root, parts):
+    """(code, why, index of the first cube it cuts off) for a join_path a Metric View
+    cannot hold, else None.
+
+    A second root cuts nothing off: a member that reads that cube is placed along
+    the declared joins from the view's root, as Cube places it, or refused.
+    """
+
+    if parts[0] != root:
+        return (
+            WithheldCode.JOIN_PATH_UNSUPPORTED.value,
+            f"is on join_path '{'.'.join(parts)}', which starts at '{parts[0]}', not at the "
+            f"view's root '{root}'; a Databricks Metric View has one source",
+            len(parts),
+        )
+    for index, (left, right) in enumerate(zip(parts, parts[1:], strict=False), start=1):
+        join = _find_join(cubes[left], left, right)
+        relationship = _RELATIONSHIP_ALIASES.get(snake(str(join.get("relationship") or "")))
+        if relationship == "one_to_many":
+            why = (
+                f"is reached through join '{left}' -> '{right}', which is one_to_many; a "
+                "Databricks Metric View join matches at most one row"
+            )
+        elif (
+            reads := _join_condition_reads(join.get("sql"), left, cubes)
+        ) is not None and right not in reads:
+            why = (
+                f"is reached through join '{left}' -> '{right}', whose condition reads no "
+                f"column of '{right}'; a Databricks Metric View join keeps one match per row, "
+                "where Cube keeps every row the condition matches"
+            )
+        else:
+            continue
+        return WithheldCode.JOIN_NOT_REPRESENTABLE.value, why, index
+    return None
+
+
+def _reading_unreachable(cubes, selected, parked, unreachable, path_references, plain_references):
+    """Each selected member whose SQL reads a cube only a dropped entry reaches, with why."""
+
+    if not unreachable:
+        return {}
+    result = {}
+    for member in selected:
+        key = (member.cube, member.source_name)
+        if key in parked:
+            continue
+        is_measure = member.kind == "measure"
+        measures = _measure_closure(cubes, {key}) if is_measure else set()
+        dimensions, reads = _dimension_dependency_closure(
+            cubes, measures, set() if is_measure else {key}
+        )
+        for item in measures | dimensions:
+            reads |= {item[0], *plain_references.get(item, ())}
+            reads |= {cube_name for path in path_references.get(item, ()) for cube_name in path}
+        if hit := sorted(reads & unreachable.keys()):
+            code, why = unreachable[hit[0]]
+            result[key] = (
+                code,
+                f"{member.kind} '{member.cube}.{member.source_name}' reads cube '{hit[0]}', "
+                f"which {why}",
+            )
+    return result
+
+
+def _without_custom_granularities(cubes, selected):
+    """The cubes without the selected dimensions' custom granularities, and a message
+    for each dimension that had some."""
+
+    result = dict(cubes)
+    dropped = []
+    for member in selected:
+        if member.kind != "dimension":
+            continue
+        cube = result[member.cube]
+        dimensions = _as_named_list(cube.get("dimensions"), f"cube '{member.cube}' dimensions")
+        definition = next(
+            (item for item in dimensions if item.get("name") == member.source_name), {}
+        )
+        if not definition.get("granularities"):
+            continue
+        names = [
+            str(item.get("name"))
+            for item in _as_named_list(
+                definition["granularities"],
+                f"dimension '{member.cube}.{member.source_name}' granularities",
+            )
+        ]
+        result[member.cube] = {
+            **cube,
+            "dimensions": [
+                {key: value for key, value in item.items() if key != "granularities"}
+                if item is definition
+                else item
+                for item in dimensions
+            ],
+        }
+        dropped.append(
+            (
+                f"{member.cube}.{member.source_name}",
+                f"dimension '{member.cube}.{member.source_name}' is published without its "
+                f"custom granularities ({', '.join(names)}), which a Databricks Metric View "
+                "dimension cannot carry",
+            )
+        )
+    return result, dropped
 
 
 def _measure_closure(cubes, initial):

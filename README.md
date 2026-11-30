@@ -36,7 +36,21 @@ would. With `strict_multi_stage=False`, a selected measure that uses one of thes
 properties or `rolling_window`, or references such a measure through other
 measures, is left out of the view and reported as a `MULTI_STAGE_MEASURE_PARKED`
 issue naming it, and the rest of the view converts; a view left with no member is
-still refused. Metric expressions must be statically
+still refused.
+
+With `strict_members=False`, a selected member no Metric View can hold is left out
+of the view and reported as a `bridge` issue whose `code` says why, and the rest of
+the view converts. A view entry whose `join_path` starts at another cube than the
+first entry's (`JOIN_PATH_UNSUPPORTED`), or crosses a `one_to_many` join or a join
+whose condition reads no column of the joined cube (`JOIN_NOT_REPRESENTABLE`), is
+dropped with all its members, and so is every selected member whose SQL reads a cube
+only such an entry reaches. Cube joins a cube only for a query that reads one of its
+members, so the members left keep Cube's numbers; folding a `1 = 1` join into the
+source instead would multiply every total by the joined cube's row count. The first
+entry's root stays the view's root. A selected segment is left out
+(`SEGMENT_UNSUPPORTED`). A selected hierarchy, and a selected time dimension's custom
+`granularities`, are dropped with a `METADATA_DROPPED` issue: the dimension itself
+publishes. A view left with no member is still refused. Metric expressions must be statically
 parseable without lambda binding scopes so the bridge can prove the source dataset
 of every physical column. A measure may contain a subquery, such as a correlated
 `{CUBE}.id IN (SELECT id FROM t WHERE t.ts = {CUBE}.ts)`. The subquery's own
@@ -197,9 +211,9 @@ sentence. Each family shares one remedy:
 | `CUBE_VIEW_NOT_FOUND` | The requested view is not in the model. | Publish a view the model defines. |
 | `CUBE_VIEW_INVALID` | The view definition is malformed. | Correct the named view entry. |
 | `CUBE_MODEL_INVALID` | A cube definition is malformed or cyclic. | Correct the named cube or member. |
-| `CUBE_VIEW_JOIN_PATH_UNSUPPORTED` | The view has several roots, or reaches a cube along more than one path. | One root, one `join_path` per cube. |
-| `CUBE_VIEW_JOIN_NOT_REPRESENTABLE` | A join or fan-out a Metric View join cannot hold. | Change the join condition, or publish a view rooted at the joined cube. |
-| `CUBE_MEMBER_UNSUPPORTED` | A selected segment, hierarchy, geo, switch or sub_query dimension, custom granularity, split view entry, or measure with no Metric View form. | Leave the member out of the view. |
+| `CUBE_VIEW_JOIN_PATH_UNSUPPORTED` | The view has several roots (withheld under `strict_members=False`), or reaches a cube along more than one path. | One root, one `join_path` per cube. |
+| `CUBE_VIEW_JOIN_NOT_REPRESENTABLE` | A join or fan-out a Metric View join cannot hold; a view entry behind one is withheld under `strict_members=False`. | Change the join condition, or publish a view rooted at the joined cube. |
+| `CUBE_MEMBER_UNSUPPORTED` | A selected segment, hierarchy, geo, switch or sub_query dimension, custom granularity, split view entry, or measure with no Metric View form; under `strict_members=False` a segment is withheld and a hierarchy or custom granularity dropped. | Leave the member out of the view. |
 | `CUBE_MEMBER_SQL_UNSUPPORTED` | A member's SQL cannot be qualified or rendered for one Metric View namespace. | Rewrite the named member's SQL, or leave it out. |
 | `CUBE_MEMBER_NAME_CONFLICT` | Published names or join aliases collide ignoring case, or dimensions read each other's names. | Rename one in the view. |
 | `CUBE_PRIMARY_KEY_REQUIRED` | A bare `count` measure's cube has no primary key. | Mark the key dimension `primary_key: true`. |
