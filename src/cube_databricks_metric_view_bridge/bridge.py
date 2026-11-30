@@ -22,7 +22,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.tokens import TokenType
 
 from .refusal import REPORT_FIX, Refusal, RefusalCode, leave_out
-from .view_projection import _convert_cube_view_to_ossie_with_provenance, cube_alias
+from .view_projection import _convert_cube_view_to_ossie_with_provenance
 
 
 @dataclasses.dataclass(frozen=True)
@@ -298,17 +298,19 @@ def _resolve_dataset_sources(
     return tuple(resolutions)
 
 
-def _add_source_columns(document: dict, source_columns: dict[str, dict[str, str]]) -> None:
+def _add_source_columns(
+    document: dict, source_columns: dict[str, tuple[str, dict[str, str]]]
+) -> None:
     """Compute each dataset's source columns over its table, aliased as Cube aliases it."""
 
     for dataset in document["semantic_model"][0].get("datasets") or []:
-        columns = source_columns.get(dataset["name"])
-        if not columns:
+        if dataset["name"] not in source_columns:
             continue
+        alias, columns = source_columns[dataset["name"]]
         source = dataset["source"]
         relation = f"({source})" if re.match(r"(?i)(select|with)\b", source) else source
         computed = ", ".join(f"{sql} AS {column}" for column, sql in columns.items())
-        dataset["source"] = f"SELECT *, {computed} FROM {relation} AS {cube_alias(dataset['name'])}"
+        dataset["source"] = f"SELECT *, {computed} FROM {relation} AS {alias}"
 
 
 def _qualify_table_source(

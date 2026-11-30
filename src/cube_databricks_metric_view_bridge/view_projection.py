@@ -74,8 +74,8 @@ class _ProjectionProvenance:
     dataset_data_sources: dict[str, str]
     # Carrier column -> (declaring cube, joined cube, condition template).
     join_conditions: dict[str, tuple[str, str, str]]
-    # Cube -> {column: SQL} the Metric View computes in that cube's source.
-    source_columns: dict[str, dict[str, str]]
+    # Cube -> (its table's alias, {column: SQL}) the Metric View computes in its source.
+    source_columns: dict[str, tuple[str, dict[str, str]]]
     # Without strict_members: (code, cube.member, reason) for each member left out.
     withheld: tuple[tuple[str, str, str], ...] = ()
     # Without strict_members: (cube.member, message) for metadata published without.
@@ -1603,10 +1603,19 @@ def _unused_prefix(cubes, base):
     return base
 
 
-def cube_alias(cube_name):
-    """The alias Cube gives a cube's table in a query, and fills `{CUBE}` with."""
+def _cube_alias(cube_name, cube):
+    """The alias Cube gives a cube's table in a query, and fills `{CUBE}` with.
 
-    return exp.to_identifier(cube_name, quoted=True).sql(dialect="databricks")
+    Cube's `inflection.underscore(sqlAlias || name)`: `_` before each capital, no
+    leading `_`, lowercased, so `lineItems` is `line_items`.
+    """
+
+    name = str(cube.get("sql_alias") or cube_name)
+    return re.sub(r"^_", "", re.sub(r"([A-Z])", r"_\1", name)).lower()
+
+
+def _quoted_cube_alias(cube_name, cube):
+    return exp.to_identifier(_cube_alias(cube_name, cube), quoted=True).sql(dialect="databricks")
 
 
 # Nodes that may aggregate, window or generate the rows around them. sqlglot reads
@@ -1965,7 +1974,13 @@ class _DimensionResolver:
                 for text in _dimension_expression_texts(self._dimensions[marker])
             ):
                 sql = self._cube_sql(cube_name, member_name, stack)
-                others = frozenset(name.casefold() for name in self._cubes if name != cube_name)
+                # Cube's query reads a joined cube's table by its alias; a raw name may match too.
+                others = frozenset(
+                    name.casefold()
+                    for other, cube in self._cubes.items()
+                    if other != cube_name
+                    for name in (other, _cube_alias(other, cube))
+                )
                 if _needs_source_column(sql, others) and not self.reads_other_cube(
                     cube_name, member_name
                 ):
@@ -1984,7 +1999,7 @@ class _DimensionResolver:
         marker = (cube_name, member_name)
         self._refuse_cycle(marker, stack)
         stack = stack + (marker,)
-        alias = cube_alias(cube_name)
+        alias = _quoted_cube_alias(cube_name, self._cubes[cube_name])
 
         def resolve(body):
             target = self._dimension_target(body, cube_name, stack)
@@ -2410,7 +2425,10 @@ def _apply_projection(model, cubes, selected, carriers, metric_view):
         dataset_markers,
         dataset_data_sources,
         join_conditions,
-        dim_resolver.source_columns or {},
+        {
+            cube_name: (_quoted_cube_alias(cube_name, cubes[cube_name]), columns)
+            for cube_name, columns in (dim_resolver.source_columns or {}).items()
+        },
     )
 
 

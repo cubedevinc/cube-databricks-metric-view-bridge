@@ -346,3 +346,59 @@ def test_withheld_members_that_read_a_computed_dimension_leave_only_the_kept_one
         "metrics.layout_entitled",
         "metrics.layout_entitlements",
     ]
+
+
+_ALIAS_MODEL = """
+cubes:
+  - name: %s
+    sql_table: main.sales.orders
+%s
+    joins:
+      - {name: users, sql: "{CUBE}.user_id = {users}.id", relationship: many_to_one}
+    dimensions:
+      - {name: id, sql: id, type: number, primary_key: true}
+      - name: item_count
+        sql: "(SELECT COUNT(*) FROM main.sales.order_items i WHERE i.order_id = {CUBE}.id%s)"
+        type: number
+  - name: users
+    sql_table: main.sales.users
+    sql_alias: u
+    dimensions:
+      - {name: id, sql: id, type: number, primary_key: true}
+views:
+  - name: probe
+    cubes:
+      - {join_path: %s, includes: [item_count]}
+      - {join_path: %s.users, includes: [id]}
+"""
+
+
+@pytest.mark.parametrize(
+    ("cube", "sql_alias", "alias"),
+    [
+        ("orders", "", "`orders`"),
+        ("orders", "    sql_alias: o", "`o`"),
+        ("lineItems", "", "`line_items`"),
+        ("_orders", "", "`orders`"),
+        ("_Orders", "", "`_orders`"),
+    ],
+)
+def test_the_source_aliases_the_table_as_cube_does(cube, sql_alias, alias):
+    # Cube aliases a cube's table, and fills {CUBE}, with inflection.underscore(sql_alias || name),
+    # which drops one leading underscore after marking each capital.
+    model = _ALIAS_MODEL % (cube, sql_alias, "", cube, cube)
+
+    metric_view = _convert(model)
+
+    assert metric_view["source"] == (
+        "SELECT *, (SELECT COUNT(*) FROM main.sales.order_items i WHERE i.order_id = "
+        f"{alias}.id) AS __cube_dmv_column_0__ FROM main.sales.orders AS {alias}"
+    )
+
+
+@pytest.mark.parametrize("qualifier", ["u", "users"])
+def test_a_column_qualified_by_another_cube_s_alias_or_name_stays_refused(qualifier):
+    model = _ALIAS_MODEL % ("orders", "", f" AND i.user_id = {qualifier}.id", "orders", "orders")
+
+    with pytest.raises(ConversionError, match="cannot qualify safely"):
+        _convert(model)

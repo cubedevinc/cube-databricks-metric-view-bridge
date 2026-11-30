@@ -68,9 +68,12 @@ subqueries. A dimension whose own SQL has a subquery or a lambda, such as
 is computed as a column of its cube's dataset source, where it has the value Cube
 gives it on each row of the cube's table: the source becomes
 ``SELECT *, (<the SQL as Cube renders it>) AS __cube_dmv_column_0__ FROM <table> AS `cube` ``,
-and the dimension, and every member that reads it, reads that column. Only
+where `` `cube` `` is the alias Cube gives the table and fills `{CUBE}` with (its
+`sql_alias`, or its name, underscored: `lineItems` is `line_items`), and the
+dimension, and every member that reads it, reads that column. Only
 a dimension that reads its own cube alone is computed: one that reads another cube
-(a member, `{cube}.column`, or a column qualified by another projected cube's name)
+(a member, `{cube}.column`, or a column qualified by another projected cube's name
+or alias)
 or a measure, pastes a `geo` or `switch` dimension, aggregates, windows or generates
 rows (`explode`, `inline`) outside the subquery, calls a function the bridge does not
 know outside it, or cannot be parsed is still rejected.
