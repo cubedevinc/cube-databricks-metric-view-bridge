@@ -22,7 +22,7 @@ from sqlglot.errors import SqlglotError
 from sqlglot.tokens import TokenType
 
 from .refusal import REPORT_FIX, Refusal, RefusalCode, leave_out
-from .view_projection import _convert_cube_view_to_ossie_with_provenance
+from .view_projection import _convert_cube_view_to_ossie_with_provenance, cube_alias
 
 
 @dataclasses.dataclass(frozen=True)
@@ -135,6 +135,7 @@ def convert_cube_view_to_databricks_metric_view(
         default_catalog=default_catalog,
         default_schema=default_schema,
     )
+    _add_source_columns(document, provenance.source_columns)
     normalized = OSIDocument.model_validate(document).to_osi_yaml()
     converter_input, converter_sources, source_datasets = _mask_converter_sources(normalized)
 
@@ -295,6 +296,19 @@ def _resolve_dataset_sources(
             )
         )
     return tuple(resolutions)
+
+
+def _add_source_columns(document: dict, source_columns: dict[str, dict[str, str]]) -> None:
+    """Compute each dataset's source columns over its table, aliased as Cube aliases it."""
+
+    for dataset in document["semantic_model"][0].get("datasets") or []:
+        columns = source_columns.get(dataset["name"])
+        if not columns:
+            continue
+        source = dataset["source"]
+        relation = f"({source})" if re.match(r"(?i)(select|with)\b", source) else source
+        computed = ", ".join(f"{sql} AS {column}" for column, sql in columns.items())
+        dataset["source"] = f"SELECT *, {computed} FROM {relation} AS {cube_alias(dataset['name'])}"
 
 
 def _qualify_table_source(
