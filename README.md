@@ -42,7 +42,7 @@ With `strict_members=False`, a selected member no Metric View can hold is left o
 of the view and reported as a `bridge` issue whose `code` says why, and the rest of
 the view converts. A view entry whose `join_path` starts at another cube than the
 first entry's (`JOIN_PATH_UNSUPPORTED`), or crosses a `one_to_many` join or a join
-whose condition reads no column of the joined cube (`JOIN_NOT_REPRESENTABLE`), is
+whose condition, or a branch of it, reads no column of the joined cube (`JOIN_NOT_REPRESENTABLE`), is
 dropped with all its members, and so is every selected member whose SQL reads a cube
 only such an entry reaches. A cube that both a dropped and a kept entry reach refuses the
 view, as two paths to one cube do. Cube joins a cube only for a query that reads one of its
@@ -133,8 +133,10 @@ join is published even when the view selects nothing of `Y`. Any other condition
 reads a cube other than the two it joins, a condition that reads a measure, and a
 `table.column` written without a cube reference are rejected, and so is a view that
 also reaches `X` through another join path. So is a
-condition that reads no column of the joined cube, such as `1 = 1`: a Metric View join
-keeps one match per row, where Cube keeps every row the condition matches. The
+condition that reads no column of the joined cube, such as `1 = 1`, and one with a
+branch that reads none, such as `{CUBE}.id = {X}.id OR 1 = 1`, followed through AND,
+OR, NOT and parentheses: a Metric View join keeps one match per row, where Cube keeps
+every row the condition matches. The
 intermediate Ossie artifact of
 `convert_cube_view_to_databricks_metric_view` carries such a join as a relationship
 on a carrier column, since an Ossie relationship holds only column equalities;
