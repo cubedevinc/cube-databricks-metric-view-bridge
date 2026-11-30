@@ -74,6 +74,8 @@ class _ProjectionProvenance:
     dataset_data_sources: dict[str, str]
     # Carrier column -> (declaring cube, joined cube, condition template).
     join_conditions: dict[str, tuple[str, str, str]]
+    # Cube -> (its table's alias, {column: SQL}) the Metric View computes in its source.
+    source_columns: dict[str, tuple[str, dict[str, str]]]
     # Without strict_members: (code, cube.member, reason) for each member left out.
     withheld: tuple[tuple[str, str, str], ...] = ()
     # Without strict_members: (cube.member, message) for metadata published without.
@@ -1590,11 +1592,66 @@ def _member_references(text, own_cube, cubes):
 
 
 def _dataset_markers(cubes):
-    base = "__cube_dmv_dataset_"
+    base = _unused_prefix(cubes, "__cube_dmv_dataset_")
+    return {cube_name: f"{base}{index}__" for index, cube_name in enumerate(cubes)}
+
+
+def _unused_prefix(cubes, base):
     corpus = repr(cubes).casefold()
     while base in corpus:
         base = "_" + base
-    return {cube_name: f"{base}{index}__" for index, cube_name in enumerate(cubes)}
+    return base
+
+
+def _cube_alias(cube_name, cube):
+    """The alias Cube gives a cube's table in a query, and fills `{CUBE}` with.
+
+    Cube's `inflection.underscore(sqlAlias || name)`: `_` before each capital, no
+    leading `_`, lowercased, so `lineItems` is `line_items`.
+    """
+
+    name = str(cube.get("sql_alias") or cube_name)
+    return re.sub(r"^_", "", re.sub(r"([A-Z])", r"_\1", name)).lower()
+
+
+def _quoted_cube_alias(cube_name, cube):
+    return exp.to_identifier(_cube_alias(cube_name, cube), quoted=True).sql(dialect="databricks")
+
+
+# Nodes that may aggregate, window or generate the rows around them. sqlglot reads
+# Databricks' any() as exp.Any, and a function it does not know may be either.
+_ROW_SET_NODES = (exp.AggFunc, exp.Any, exp.Window, exp.Explode, exp.Inline, exp.Anonymous)
+
+
+def _needs_source_column(sql, other_cubes=frozenset()):
+    """Whether SQL binds names of its own, a subquery or a lambda, so no column of it
+    can be qualified for a Metric View, and still has one value per row of its table.
+
+    SQL that aggregates, windows or generates rows outside a subquery would run over
+    every source row rather than the rows a Cube query reads, a column qualified by
+    another cube's name reads that cube's table when Cube's query joins it, and SQL
+    sqlglot cannot parse is unknown.
+    """
+
+    try:
+        tokens = Dialect.get_or_raise("databricks").tokenize(sql)
+        tree = parse_one(sql, read="databricks")
+    except SqlglotError:
+        return False
+    if (
+        tree is None
+        or any(
+            node.find_ancestor(exp.Query) is None for node in tree.find_all(*_ROW_SET_NODES)
+        )
+        or any(
+            len(column.parts) > 1 and column.parts[0].name.casefold() in other_cubes
+            for column in tree.find_all(exp.Column)
+        )
+    ):
+        return False
+    return tree.find(exp.Query) is not None or any(
+        token.token_type is TokenType.ARROW for token in tokens
+    )
 
 
 def _replace_raw_dataset_aliases(sql, own_cube, markers, *, reject_cross, scope):
@@ -1743,13 +1800,17 @@ def _render_dataset_markers(expression, replacements):
 
 
 class _DimensionResolver:
-    def __init__(self, cubes, dataset_markers):
+    def __init__(self, cubes, dataset_markers, source_columns=False):
         self._cubes = cubes
         self._dataset_markers = dataset_markers
         self._known_markers = frozenset(marker.casefold() for marker in dataset_markers.values())
         self._dimensions = {}
         self._measures = set()
         self._cache = {}
+        # A Metric View can compute a dimension in its cube's source; an Ossie field cannot.
+        self.source_columns = {} if source_columns else None
+        self._source_column_names = {}
+        self._column_prefix = _unused_prefix(cubes, "__cube_dmv_column_")
         for cube_name, cube in cubes.items():
             for dim in _as_named_list(cube.get("dimensions"), f"cube '{cube_name}' dimensions"):
                 self._dimensions[(cube_name, dim.get("name"))] = dim
@@ -1876,24 +1937,17 @@ class _DimensionResolver:
         if key in self._cache:
             return self._cache[key]
         marker = (cube_name, member_name)
-        if marker in stack:
-            chain = " -> ".join(f"{c}.{m}" for c, m in stack + (marker,))
-            raise Refusal(
-                RefusalCode.MODEL_INVALID,
-                f"dimension reference cycle: {chain}",
-                f"Remove one of the references in {chain}.",
-            )
-        dim = self._dimensions[marker]
-        dtype = str(dim.get("type") or "string").lower()
-        if dtype in ("geo", "switch") or dim.get("sub_query"):
-            raise Refusal(
-                RefusalCode.MEMBER_UNSUPPORTED,
-                f"dimension '{cube_name}.{member_name}' has no safe static publication expression",
-                leave_out(f"dimension '{cube_name}.{member_name}'"),
-            )
-        if dim.get("case") is not None:
+        self._refuse_cycle(marker, stack)
+        dim = self._static_dimension(cube_name, member_name)
+        column = self._source_column(cube_name, member_name, stack)
+        if column is not None:
+            expr = f"{self._dataset_markers[cube_name]}.{column}" if qualified else column
+        elif dim.get("case") is not None:
             expr = self._case_expression(
-                cube_name, member_name, dim["case"], qualified, stack + (marker,)
+                cube_name,
+                member_name,
+                dim["case"],
+                lambda sql: self._translate(sql, cube_name, qualified, stack + (marker,)),
             )
         elif dim.get("sql") is None:
             expr = f"{self._dataset_markers[cube_name]}.{member_name}" if qualified else member_name
@@ -1901,6 +1955,74 @@ class _DimensionResolver:
             expr = self._translate(dim["sql"], cube_name, qualified, stack + (marker,))
         self._cache[key] = expr
         return expr
+
+    def _source_column(self, cube_name, member_name, stack):
+        """The source column a Metric View reads a dimension from, or None to read its SQL.
+
+        Only a dimension that reads its own cube alone is computed in the cube's source,
+        where it has the value Cube gives it on each row of the cube's table.
+        """
+
+        marker = (cube_name, member_name)
+        if self.source_columns is None:
+            return None
+        if marker not in self._source_column_names:
+            column = None
+            # A dimension that only reads such a dimension reads its column instead.
+            if any(
+                _needs_source_column(_mask_references(text)[0])
+                for text in _dimension_expression_texts(self._dimensions[marker])
+            ):
+                sql = self._cube_sql(cube_name, member_name, stack)
+                # Cube's query reads a joined cube's table by its alias; a raw name may match too.
+                others = frozenset(
+                    name.casefold()
+                    for other, cube in self._cubes.items()
+                    if other != cube_name
+                    for name in (other, _cube_alias(other, cube))
+                )
+                if _needs_source_column(sql, others) and not self.reads_other_cube(
+                    cube_name, member_name
+                ):
+                    column = f"{self._column_prefix}{sum(map(len, self.source_columns.values()))}__"
+                    self.source_columns.setdefault(cube_name, {})[column] = sql
+            self._source_column_names[marker] = column
+        return self._source_column_names[marker]
+
+    def _cube_sql(self, cube_name, member_name, stack):
+        """A dimension's SQL as Cube writes it into a query that reads only its cube.
+
+        Cube aliases the table by the cube's name, fills `{CUBE}` with that alias,
+        prefixes SQL that is one identifier with it, and pastes each dimension it reads.
+        """
+
+        marker = (cube_name, member_name)
+        self._refuse_cycle(marker, stack)
+        stack = stack + (marker,)
+        alias = _quoted_cube_alias(cube_name, self._cubes[cube_name])
+
+        def resolve(body):
+            target = self._dimension_target(body, cube_name, stack)
+            if target is None:
+                return None
+            inner = self._cube_sql(*target, stack)
+            return f"({inner})" if has_top_level_operator(inner) else inner
+
+        def translate(sql):
+            out, _ = cube_sql_to_ossie(
+                sql, cube_name, resolve_ref=resolve, self_prefix=alias, cube_names=self._cubes
+            )
+            return out
+
+        dim = self._static_dimension(cube_name, member_name)
+        sql = dim.get("sql")
+        if dim.get("case") is not None:
+            return self._case_expression(cube_name, member_name, dim["case"], translate)
+        if sql is None:
+            return f"{alias}.{member_name}"
+        if re.fullmatch(r"\s*[_a-zA-Z][_a-zA-Z0-9]*\s*", str(sql)):
+            return f"{alias}.{str(sql).strip()}"
+        return translate(sql)
 
     def _translate(self, sql, cube_name, qualified, stack):
         scope = f"dimension '{stack[0][0]}.{stack[0][1]}'"
@@ -1927,7 +2049,29 @@ class _DimensionResolver:
             )
         return out
 
-    def _resolve(self, body, own_cube, qualified, stack):
+    def _static_dimension(self, cube_name, member_name):
+        dim = self._dimensions[(cube_name, member_name)]
+        dtype = str(dim.get("type") or "string").lower()
+        if dtype in ("geo", "switch") or dim.get("sub_query"):
+            raise Refusal(
+                RefusalCode.MEMBER_UNSUPPORTED,
+                f"dimension '{cube_name}.{member_name}' has no safe static publication expression",
+                leave_out(f"dimension '{cube_name}.{member_name}'"),
+            )
+        return dim
+
+    def _refuse_cycle(self, marker, stack):
+        if marker in stack:
+            chain = " -> ".join(f"{c}.{m}" for c, m in stack + (marker,))
+            raise Refusal(
+                RefusalCode.MODEL_INVALID,
+                f"dimension reference cycle: {chain}",
+                f"Remove one of the references in {chain}.",
+            )
+
+    def _dimension_target(self, body, own_cube, stack):
+        """The dimension a reference names, None for a column or the cube itself."""
+
         head, dot, rest = body.partition(".")
         if not dot:
             if body in ("CUBE", "TABLE", own_cube):
@@ -1946,7 +2090,11 @@ class _DimensionResolver:
                 "cannot be published safely",
                 leave_out(f"dimension '{stack[0][0]}.{stack[0][1]}'"),
             )
-        if target not in self._dimensions:
+        return target if target in self._dimensions else None
+
+    def _resolve(self, body, own_cube, qualified, stack):
+        target = self._dimension_target(body, own_cube, stack)
+        if target is None:
             return None
         if not qualified and target[0] != own_cube:
             raise Refusal(
@@ -1960,7 +2108,7 @@ class _DimensionResolver:
         inner = self.expression(target[0], target[1], qualified, stack)
         return f"({inner})" if has_top_level_operator(inner) else inner
 
-    def _case_expression(self, cube_name, member_name, case, qualified, stack):
+    def _case_expression(self, cube_name, member_name, case, translate):
         if not isinstance(case, dict):
             raise Refusal(
                 RefusalCode.MODEL_INVALID,
@@ -1975,9 +2123,8 @@ class _DimensionResolver:
                     f"dimension '{cube_name}.{member_name}' has an invalid case.when entry",
                     f"Give each case.when entry on dimension '{cube_name}.{member_name}' a sql.",
                 )
-            condition = self._translate(branch["sql"], cube_name, qualified, stack)
             parts.append(
-                f"WHEN {condition} THEN {self._case_label(branch, cube_name, qualified, stack)}"
+                f"WHEN {translate(branch['sql'])} THEN {self._case_label(branch, translate)}"
             )
         if not parts:
             raise Refusal(
@@ -1987,10 +2134,10 @@ class _DimensionResolver:
             )
         otherwise = case.get("else")
         if isinstance(otherwise, dict) and "label" in otherwise:
-            parts.append(f"ELSE {self._case_label(otherwise, cube_name, qualified, stack)}")
+            parts.append(f"ELSE {self._case_label(otherwise, translate)}")
         return "CASE " + " ".join(parts) + " END"
 
-    def _case_label(self, holder, cube_name, qualified, stack):
+    def _case_label(self, holder, translate):
         label = holder.get("label")
         if isinstance(label, dict):
             if label.get("sql") is None:
@@ -1999,7 +2146,7 @@ class _DimensionResolver:
                     "case label object has no sql",
                     "Give the case label a sql.",
                 )
-            return self._translate(label["sql"], cube_name, qualified, stack)
+            return translate(label["sql"])
         return "'" + str(label if label is not None else "").replace("'", "''") + "'"
 
 
@@ -2152,7 +2299,7 @@ def _apply_projection(model, cubes, selected, carriers, metric_view):
     resolver_issues = IssueLog()
     dataset_markers = _dataset_markers(cubes)
     dataset_names = {marker: cube_name for cube_name, marker in dataset_markers.items()}
-    dim_resolver = _DimensionResolver(cubes, dataset_markers)
+    dim_resolver = _DimensionResolver(cubes, dataset_markers, source_columns=metric_view)
     join_conditions = {
         carrier: (
             own,
@@ -2278,6 +2425,10 @@ def _apply_projection(model, cubes, selected, carriers, metric_view):
         dataset_markers,
         dataset_data_sources,
         join_conditions,
+        {
+            cube_name: (_quoted_cube_alias(cube_name, cubes[cube_name]), columns)
+            for cube_name, columns in (dim_resolver.source_columns or {}).items()
+        },
     )
 
 

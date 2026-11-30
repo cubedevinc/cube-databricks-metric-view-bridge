@@ -62,8 +62,22 @@ from the outer row is added to the Metric View `source` under a unique name
 (`SELECT *, ts AS __cube_outer_0__ FROM ...`) and referenced by that name. A
 subquery that reads a joined cube or a measure is rejected, and so is one that reads
 a dimension whose SQL has a bare column: Cube pastes that SQL into the subquery,
-where the column binds to the subquery's own table. Dimension and join SQL still
-reject subqueries. Joined-dataset references retain their
+where the column binds to the subquery's own table. Join SQL still rejects
+subqueries. A dimension whose own SQL has a subquery or a lambda, such as
+`(SELECT COUNT(*) FROM entitlements e WHERE e.account_key = {CUBE}.account_key)`,
+is computed as a column of its cube's dataset source, where it has the value Cube
+gives it on each row of the cube's table: the source becomes
+``SELECT *, (<the SQL as Cube renders it>) AS __cube_dmv_column_0__ FROM <table> AS `cube` ``,
+where `` `cube` `` is the alias Cube gives the table and fills `{CUBE}` with (its
+`sql_alias`, or its name, underscored: `lineItems` is `line_items`), and the
+dimension, and every member that reads it, reads that column. Only
+a dimension that reads its own cube alone is computed: one that reads another cube
+(a member, `{cube}.column`, or a column qualified by another projected cube's name
+or alias)
+or a measure, pastes a `geo` or `switch` dimension, aggregates, windows or generates
+rows (`explode`, `inline`) outside the subquery, calls a function the bridge does not
+know outside it, or cannot be parsed is still rejected.
+Joined-dataset references retain their
 Cube reference provenance; a physical multipart column is never inferred to be a
 join merely because its first component matches a cube name.
 Source-owned fields and metric columns use Databricks' explicit `source` qualifier,

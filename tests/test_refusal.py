@@ -129,7 +129,9 @@ cubes:
         type: time
         granularities:
           - {name: fiscal_year, interval: 1 year, offset: 3 months}
-      - {name: top_item, sql: "(SELECT max(sku) FROM main.sales.items)", type: string}
+      - name: top_item
+        sql: "(SELECT max(sku) FROM main.sales.items i WHERE i.user_id = {users.id})"
+        type: string
     measures:
       - {name: count, type: count}
       - {name: broken, sql: "SUM(amount", type: number}

@@ -499,15 +499,22 @@ def test_source_shaped_physical_path_is_not_treated_as_metric_view_alias():
         "transform(values, x -> x + 1)",
     ],
 )
-def test_unsafe_joined_dimension_expressions_fail_closed(expression):
+def test_joined_dimension_with_a_subquery_or_lambda_reads_a_column_of_its_join_source(
+    expression,
+):
     model = _NESTED_MODEL.replace(
         "sql: \"CONCAT({name}, ' (', {code}, ')')\"",
         f'sql: "{expression}"',
     )
 
-    with pytest.raises(ConversionError, match="cannot qualify safely") as refused:
-        _convert(model)
-    assert refused.value.code == "CUBE_MEMBER_SQL_UNSUPPORTED"
+    metric_view = yaml.safe_load(_convert(model).metric_view_yaml)
+    expressions = {item["name"]: item["expr"] for item in metric_view["dimensions"]}
+
+    countries = _joins_by_name(metric_view)["countries"]
+    assert countries["source"] == (
+        f"SELECT *, {expression} AS __cube_dmv_column_0__ FROM main.sales.countries AS `countries`"
+    )
+    assert expressions["display_name"] == "customers.countries.__cube_dmv_column_0__"
 
 
 def test_non_root_source_override_updates_source_join_direction_and_qualification():
