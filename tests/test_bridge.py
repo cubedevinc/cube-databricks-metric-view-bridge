@@ -1155,6 +1155,59 @@ def test_condition_join_reading_no_column_of_the_joined_cube_is_refused(conditio
         _convert(model)
 
 
+@pytest.mark.parametrize(
+    "condition",
+    [
+        "{CUBE}.customer_id = {customers}.id OR 1 = 1",
+        "{CUBE}.customer_id = {customers}.id OR {CUBE}.ordered_at >= '2020-01-01'",
+        "{CUBE}.id > 0 AND ({CUBE}.customer_id = {customers}.id OR true)",
+        "NOT ({CUBE}.customer_id <> {customers}.id AND {CUBE}.id > 0)",
+    ],
+)
+def test_condition_join_with_a_branch_reading_no_column_of_the_joined_cube_is_refused(
+    condition,
+):
+    # On that branch Cube keeps every customer row, where a Metric View join keeps one.
+    model = _CONDITION_MODEL.replace(
+        "{CUBE}.customer_id = {customers}.id\n"
+        "          AND {CUBE}.ordered_at >= {customers}.valid_from\n"
+        "          AND {CUBE}.ordered_at < {customers}.valid_to",
+        condition,
+    )
+
+    with pytest.raises(
+        ConversionError, match="has a branch that reads no column of 'customers'"
+    ) as refused:
+        _convert(model)
+    assert refused.value.code == "CUBE_VIEW_JOIN_NOT_REPRESENTABLE"
+
+
+@pytest.mark.parametrize(
+    "condition, on",
+    [
+        (
+            "{CUBE}.customer_id = {customers}.id OR {CUBE}.ordered_at = {customers}.valid_from",
+            "source.customer_id = customers.id OR source.ordered_at = customers.valid_from",
+        ),
+        (
+            "NOT ({CUBE}.customer_id <> {customers}.id OR {CUBE}.id < 0)",
+            "NOT (source.customer_id <> customers.id OR source.id < 0)",
+        ),
+    ],
+)
+def test_condition_join_reading_the_joined_cube_on_every_branch_is_published(condition, on):
+    model = _CONDITION_MODEL.replace(
+        "{CUBE}.customer_id = {customers}.id\n"
+        "          AND {CUBE}.ordered_at >= {customers}.valid_from\n"
+        "          AND {CUBE}.ordered_at < {customers}.valid_to",
+        condition,
+    )
+
+    result = _convert(model)
+
+    assert _joins_by_name(yaml.safe_load(result.metric_view_yaml))["customers"]["on"] == on
+
+
 def test_cross_join_reached_only_through_a_dimension_is_refused():
     # The view projects no customers member: the join exists only for the dimension.
     model = (
@@ -1379,8 +1432,9 @@ def test_nested_join_keeps_the_hop_to_its_parent_when_the_view_selects_none_of_i
         '"{accounts}.plan = {plans}.plan_name AND {CUBE.region} = {accounts}.region"',
         # Reads two cubes other than the two it joins.
         '"{accounts}.plan = {plans}.plan_name AND {regions}.name = {plans}.region"',
-        # Reads no column of the joined cube.
+        # Reads no column of the joined cube, on every branch or on one.
         "\"{accounts}.plan = 'pro'\"",
+        '"{accounts}.plan = {plans}.plan_name OR 1 = 1"',
     ],
 )
 def test_join_reading_a_third_cube_that_cannot_nest_is_refused(condition):

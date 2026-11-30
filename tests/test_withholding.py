@@ -90,11 +90,24 @@ def _bridge_issues(result):
     return [(item.code, item.element) for item in result.issues if item.origin == "bridge"]
 
 
-def test_members_behind_a_cross_join_are_withheld_with_every_member_that_reads_them():
+@pytest.mark.parametrize(
+    "condition, reason",
+    [
+        ("1 = 1", "whose condition reads no column of 'layout'"),
+        (
+            "{CUBE}.layout_id = {layout}.idx OR 1 = 1",
+            "whose condition has a branch that reads no column of 'layout'",
+        ),
+    ],
+)
+def test_members_behind_a_cross_join_are_withheld_with_every_member_that_reads_them(
+    condition, reason
+):
     model = _view(
         "{join_path: metrics, includes: [region, sessions, layout_value, layout_label]}",
         "{join_path: metrics.layout, includes: [idx, label]}",
-    )
+    ).replace('{name: layout, sql: "1 = 1",', f'{{name: layout, sql: "{condition}",')
+    assert condition in model
 
     result = _convert(model)
 
@@ -108,7 +121,7 @@ def test_members_behind_a_cross_join_are_withheld_with_every_member_that_reads_t
         ("JOIN_NOT_REPRESENTABLE", "metrics.layout_label"),
     ]
     reasons = {item.element: item.message for item in result.issues}
-    assert "whose condition reads no column of 'layout'" in reasons["layout.idx"]
+    assert reason in reasons["layout.idx"]
     assert reasons["metrics.layout_value"].startswith(
         "measure 'metrics.layout_value' reads cube 'layout', which is reached through join "
         "'metrics' -> 'layout'"

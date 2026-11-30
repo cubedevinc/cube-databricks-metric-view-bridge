@@ -885,11 +885,12 @@ def _nest_third_cube_joins(cubes, required, joins):
     return required, joins
 
 
-def _join_condition_reads(sql, own_cube, cubes):
+def _join_condition_reads(sql, own_cube, cubes, every_branch=False):
     """The cubes a join condition reads, or None when one of its columns is unattributed.
 
     As in Cube, a bare column or member belongs to the declaring cube, and a raw
-    `cube.column` reads that cube's table.
+    `cube.column` reads that cube's table. With `every_branch`, only the cubes it
+    reads on every branch it can hold through.
     """
 
     if not isinstance(sql, str):
@@ -899,30 +900,57 @@ def _join_condition_reads(sql, own_cube, cubes):
     except SqlglotError:
         return None
     names = {cube_name.casefold(): cube_name for cube_name in cubes}
-    reads = set()
-    for column in tree.find_all(exp.Column):
-        _, parts = _complete_column_path(column)
-        if not parts:
-            return None
-        head = parts[0].name
-        if head in sentinels:
-            body = sentinels[head]
-            first, dot, rest = body.partition(".")
-            if first in ("CUBE", "TABLE", own_cube) or (
-                not dot and _cube_has_member(cubes[own_cube], own_cube, body)
-            ):
+
+    def reads_of(node):
+        reads = set()
+        for column in node.find_all(exp.Column):
+            _, parts = _complete_column_path(column)
+            if not parts:
+                return None
+            head = parts[0].name
+            if head in sentinels:
+                body = sentinels[head]
+                first, dot, rest = body.partition(".")
+                if first in ("CUBE", "TABLE", own_cube) or (
+                    not dot and _cube_has_member(cubes[own_cube], own_cube, body)
+                ):
+                    reads.add(own_cube)
+                elif first in cubes and "." not in rest:
+                    reads.add(first)
+                else:
+                    return None
+            elif len(parts) == 1:
                 reads.add(own_cube)
-            elif first in cubes and "." not in rest:
-                reads.add(first)
+            elif head.casefold() in names:
+                reads.add(names[head.casefold()])
             else:
                 return None
-        elif len(parts) == 1:
-            reads.add(own_cube)
-        elif head.casefold() in names:
-            reads.add(names[head.casefold()])
-        else:
-            return None
-    return reads
+        return reads
+
+    reads = reads_of(tree)
+    # Every column is attributed here, so no branch's reads are None.
+    return _read_on_every_branch(tree, reads_of) if reads is not None and every_branch else reads
+
+
+def _read_on_every_branch(node, reads_of, negated=False):
+    """What `reads_of` finds on every branch a boolean condition can hold through.
+
+    A Metric View join keeps one match per row, so a branch that reads no column of
+    the joined cube, such as `OR 1 = 1`, keeps one row where Cube keeps every row it
+    matches. Any node other than AND, OR, NOT and parentheses is read whole.
+    """
+
+    if isinstance(node, exp.Paren):
+        return _read_on_every_branch(node.this, reads_of, negated)
+    if isinstance(node, exp.Not):
+        return _read_on_every_branch(node.this, reads_of, not negated)
+    if isinstance(node, (exp.And, exp.Or)):
+        left, right = (
+            _read_on_every_branch(side, reads_of, negated) for side in (node.left, node.right)
+        )
+        # NOT turns an AND into an OR, and an OR into an AND.
+        return left & right if isinstance(node, exp.Or) != negated else left | right
+    return reads_of(node)
 
 
 def _declared_join_paths(cubes, start, target):
@@ -1149,10 +1177,12 @@ def _unholdable_hop(cubes, root, parts):
                 "Databricks Metric View join matches at most one row"
             )
         elif (
-            reads := _join_condition_reads(join.get("sql"), left, cubes)
-        ) is not None and right not in reads:
+            held := _join_condition_reads(join.get("sql"), left, cubes, every_branch=True)
+        ) is not None and right not in held:
+            reads = _join_condition_reads(join.get("sql"), left, cubes)
+            which = "reads no" if right not in reads else "has a branch that reads no"
             why = (
-                f"is reached through join '{left}' -> '{right}', whose condition reads no "
+                f"is reached through join '{left}' -> '{right}', whose condition {which} "
                 f"column of '{right}'; a Databricks Metric View join keeps one match per row, "
                 "where Cube keeps every row the condition matches"
             )
@@ -1920,15 +1950,21 @@ class _DimensionResolver:
             for cube_name in (own_cube, target)
         }
         condition = qualified(_rename_column_qualifiers(out, named), own_cube)
-        # A Metric View join keeps one match per row, so a condition such as
-        # '1 = 1' would keep one row where Cube keeps every row it matches.
-        if self._dataset_markers[target] not in condition:
+        marker = self._dataset_markers[target]
+        held = _read_on_every_branch(
+            parse_one(condition, read="databricks"),
+            lambda node: {column.parts[0].name for column in node.find_all(exp.Column)},
+        )
+        if marker not in held:
+            branch = marker in condition
             raise Refusal(
                 RefusalCode.VIEW_JOIN_NOT_REPRESENTABLE,
-                f"{scope} reads no column of '{target}'; a Databricks Metric View join keeps "
-                "one match per row, where Cube keeps every row this condition matches",
-                f"Add a condition on a column of '{target}' to {scope}, or leave '{target}' "
-                "out of the view.",
+                f"{scope} {'has a branch that reads' if branch else 'reads'} no column of "
+                f"'{target}'; a Databricks Metric View join keeps one match per row, where "
+                "Cube keeps every row this condition matches",
+                f"Add a condition on a column of '{target}' to "
+                f"{'every branch of ' if branch else ''}{scope}, or leave '{target}' out "
+                "of the view.",
             )
         return condition
 
