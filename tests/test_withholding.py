@@ -34,12 +34,14 @@ cubes:
         granularities:
           - {name: fiscal_year, interval: 1 year, offset: 3 months}
       - {name: layout_label, sql: "{layout.label}", type: string}
+      - {name: raw_label, sql: "{layout}.label", type: string}
     measures:
       - {name: sessions, sql: sessions, type: sum}
       - name: layout_value
         sql: "CASE WHEN {layout.idx} = 1 THEN {sessions} ELSE 0 END"
         type: number
       - {name: owner_sessions, sql: "CASE WHEN {owners.role} = 'AE' THEN sessions END", type: sum}
+      - {name: top_idx, sql: "{CUBE.layout.idx}", type: max}
     segments:
       - {name: paid_only, sql: "{CUBE}.plan = 'paid'"}
     hierarchies:
@@ -56,6 +58,8 @@ cubes:
       - {name: workspace_name, sql: name, type: string}
   - name: owners
     sql_table: main.sales.owners
+    joins:
+      - {name: layout, sql: "{CUBE}.layout_id = {layout}.idx", relationship: many_to_one}
     dimensions:
       - {name: id, sql: id, type: number, primary_key: true}
       - {name: role, sql: role, type: string}
@@ -125,7 +129,7 @@ def test_members_behind_a_one_to_many_join_are_withheld():
     assert "which is one_to_many" in issue.message
 
 
-def test_a_second_root_is_withheld_and_the_first_join_path_keeps_the_root():
+def test_a_second_root_is_withheld_with_its_readers_and_the_first_join_path_keeps_the_root():
     model = _view(
         "{join_path: metrics, includes: [region, sessions, owner_sessions]}",
         "{join_path: owners, includes: [role]}",
@@ -133,12 +137,45 @@ def test_a_second_root_is_withheld_and_the_first_join_path_keeps_the_root():
 
     result = _convert(model)
 
-    # owner_sessions reads owners along the declared many_to_one join, as Cube does.
     assert result.source == "metrics"
-    assert _members(result) == (["region"], ["sessions", "owner_sessions"], ["owners"])
-    [issue] = [item for item in result.issues if item.origin == "bridge"]
-    assert (issue.code, issue.element) == ("JOIN_PATH_UNSUPPORTED", "owners.role")
-    assert "starts at 'owners', not at the view's root 'metrics'" in issue.message
+    assert _members(result) == (["region"], ["sessions"], [])
+    assert _bridge_issues(result) == [
+        ("JOIN_PATH_UNSUPPORTED", "owners.role"),
+        ("JOIN_PATH_UNSUPPORTED", "metrics.owner_sessions"),
+    ]
+    reasons = {item.element: item.message for item in result.issues}
+    assert "from another root than the view's root 'metrics'" in reasons["owners.role"]
+
+
+def test_members_reading_a_cut_off_cube_by_path_or_raw_column_are_withheld():
+    model = _view(
+        "{join_path: metrics, includes: [region, sessions, raw_label, top_idx]}",
+        "{joinPath: metrics.layout, prefix: true, includes: [{name: label, alias: name}]}",
+    )
+
+    result = _convert(model)
+
+    assert _members(result) == (["region"], ["sessions"], [])
+    assert _bridge_issues(result) == [
+        ("JOIN_NOT_REPRESENTABLE", "layout.label"),
+        ("JOIN_NOT_REPRESENTABLE", "metrics.raw_label"),
+        ("JOIN_NOT_REPRESENTABLE", "metrics.top_idx"),
+    ]
+
+
+def test_a_cube_reached_by_a_dropped_and_a_kept_join_path_is_refused():
+    # Which path Cube takes for a plain {layout} read is ambiguous, as without withholding.
+    model = _view(
+        "{join_path: metrics, includes: [sessions]}",
+        "{join_path: metrics.layout, includes: [idx]}",
+        "{join_path: metrics.owners.layout, prefix: true, includes: [label]}",
+    )
+
+    with pytest.raises(Refusal) as refused:
+        _convert(model)
+
+    assert refused.value.code == RefusalCode.VIEW_JOIN_PATH_UNSUPPORTED
+    assert "'metrics.layout' and 'metrics.owners.layout'" in str(refused.value)
 
 
 def test_a_segment_is_withheld_and_a_hierarchy_and_custom_granularities_dropped():

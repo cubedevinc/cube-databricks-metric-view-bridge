@@ -1050,16 +1050,17 @@ def _withholding_plan(view, view_name, cubes):
     crosses a join no Metric View join can hold, is dropped and its members
     withheld: Cube joins a cube only for a query that reads one of its members,
     so the view's other members keep Cube's numbers. A selected segment is
-    withheld and a hierarchy dropped. Returns the view, {(cube, member): (code,
-    reason)}, {cube: (code, why)} for the cubes only dropped entries reach, and
-    [(cube.member, message)] for the dropped hierarchies.
+    withheld and a hierarchy dropped. A cube a dropped entry reaches that a kept
+    entry also reaches is refused, as two paths to a cube are. Returns the view,
+    {(cube, member): (code, reason)}, {cube: (code, why)} for the cubes only
+    dropped entries reach, and [(cube.member, message)] for the dropped hierarchies.
     """
 
     entries = view.get("cubes")
     if not isinstance(entries, list):
         return view, {}, {}, []
     root = None
-    kept, kept_cubes, publishable = [], set(), 0
+    kept, kept_paths, cut_paths, publishable = [], {}, {}, 0
     withheld, unreachable, dropped = {}, {}, []
     for raw_entry in entries:
         entry = snake_keys(raw_entry) if isinstance(raw_entry, dict) else {}
@@ -1098,8 +1099,9 @@ def _withholding_plan(view, view_name, cubes):
         if blocked:
             for cube_name in parts[blocked[2] :]:
                 unreachable.setdefault(cube_name, blocked[:2])
+                cut_paths.setdefault(cube_name, join_path)
             continue
-        kept_cubes.update(parts)
+        kept_paths.update((cube_name, join_path) for cube_name in parts)
         if left_out:
             excludes = list(raw_entry.get("excludes") or [])
             raw_entry = {
@@ -1107,6 +1109,14 @@ def _withholding_plan(view, view_name, cubes):
                 "excludes": excludes + [name for name in left_out if name not in excludes],
             }
         kept.append(raw_entry)
+    if both := sorted(cut_paths.keys() & kept_paths.keys()):
+        raise Refusal(
+            RefusalCode.VIEW_JOIN_PATH_UNSUPPORTED,
+            f"view '{view_name}': cube '{both[0]}' is reached through join paths "
+            f"'{cut_paths[both[0]]}' and '{kept_paths[both[0]]}'; publication would make its "
+            "member expressions ambiguous",
+            f"Reach cube '{both[0]}' through one join_path in view '{view_name}'.",
+        )
     if withheld and not publishable:
         raise Refusal(
             RefusalCode.VIEW_FULLY_WITHHELD,
@@ -1114,26 +1124,19 @@ def _withholding_plan(view, view_name, cubes):
             + "; ".join(reason for _, reason in withheld.values()),
             f"Include at least one member with a Metric View form in view '{view_name}'.",
         )
-    unreachable = {
-        cube_name: why for cube_name, why in unreachable.items() if cube_name not in kept_cubes
-    }
     return {**view, "cubes": kept}, withheld, unreachable, dropped
 
 
 def _unholdable_hop(cubes, root, parts):
     """(code, why, index of the first cube it cuts off) for a join_path a Metric View
-    cannot hold, else None.
-
-    A second root cuts nothing off: a member that reads that cube is placed along
-    the declared joins from the view's root, as Cube places it, or refused.
-    """
+    cannot hold, else None."""
 
     if parts[0] != root:
         return (
             WithheldCode.JOIN_PATH_UNSUPPORTED.value,
-            f"is on join_path '{'.'.join(parts)}', which starts at '{parts[0]}', not at the "
-            f"view's root '{root}'; a Databricks Metric View has one source",
-            len(parts),
+            f"is on join_path '{'.'.join(parts)}', from another root than the view's root "
+            f"'{root}'; a Databricks Metric View has one source",
+            0,
         )
     for index, (left, right) in enumerate(zip(parts, parts[1:], strict=False), start=1):
         join = _find_join(cubes[left], left, right)

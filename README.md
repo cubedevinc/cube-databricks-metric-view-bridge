@@ -44,7 +44,8 @@ the view converts. A view entry whose `join_path` starts at another cube than th
 first entry's (`JOIN_PATH_UNSUPPORTED`), or crosses a `one_to_many` join or a join
 whose condition reads no column of the joined cube (`JOIN_NOT_REPRESENTABLE`), is
 dropped with all its members, and so is every selected member whose SQL reads a cube
-only such an entry reaches. Cube joins a cube only for a query that reads one of its
+only such an entry reaches. A cube that both a dropped and a kept entry reach refuses the
+view, as two paths to one cube do. Cube joins a cube only for a query that reads one of its
 members, so the members left keep Cube's numbers; folding a `1 = 1` join into the
 source instead would multiply every total by the joined cube's row count. The first
 entry's root stays the view's root. A selected segment is left out
