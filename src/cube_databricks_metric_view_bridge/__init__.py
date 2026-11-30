@@ -11,10 +11,10 @@ from .bridge import (
     DatasetSourceResolution,
     convert_cube_view_to_databricks_metric_view,
 )
-from .refusal import Refusal, RefusalCode
+from .refusal import Refusal, RefusalCode, WithheldCode
 from .view_projection import convert_cube_view_to_ossie
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 __all__ = [
     "BridgeIssue",
@@ -22,6 +22,7 @@ __all__ = [
     "DatasetSourceResolution",
     "Refusal",
     "RefusalCode",
+    "WithheldCode",
     "convert_cube_view_to_databricks_metric_view",
     "convert_cube_view_to_ossie",
 ]
