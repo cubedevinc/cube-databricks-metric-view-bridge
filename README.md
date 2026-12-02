@@ -237,7 +237,7 @@ sentence. Each family shares one remedy:
 | `CUBE_MEMBER_SQL_UNSUPPORTED` | A member's SQL cannot be qualified or rendered for one Metric View namespace. | Rewrite the named member's SQL, or leave it out. |
 | `CUBE_MEMBER_NAME_CONFLICT` | Published names or join aliases collide ignoring case, or dimensions read each other's names. | Rename one in the view. |
 | `CUBE_PRIMARY_KEY_REQUIRED` | A bare `count` measure's cube has no primary key. | Mark the key dimension `primary_key: true`. |
-| `CUBE_SOURCE_UNSUPPORTED` | A cube's `sql_table` or `sql` is not a static table or SELECT. | Use `catalog.schema.table` or a plain SELECT. |
+| `CUBE_SOURCE_UNSUPPORTED` | A cube's `sql_table` or `sql` is not a static table or SELECT, or a `catalog_map` entry is not one identifier. | Use `catalog.schema.table` or a plain SELECT. |
 | `CUBE_DATA_SOURCE_MISMATCH` | A cube belongs to another data source than the one requested. | Align the cube's `data_source`. |
 | `CUBE_VIEW_FULLY_WITHHELD` | No selected member has a Metric View form. | Include at least one publishable member. |
 | `CUBE_VIEW_PROJECTION_FAILED` | A caller error, or converter output the bridge cannot trust. | Report the view; nothing in the model is known to cause it. |
