@@ -168,7 +168,10 @@ When `expected_data_source` is supplied, every projected and hidden dependency
 cube must use that Cube data source (`default` when `data_source` is omitted).
 Two-part `schema.table` sources can be completed with `default_catalog`; one-part
 table sources additionally require `default_schema`. Already-qualified sources
-and `SELECT`/`WITH` query sources are preserved. The result records the original
+and `SELECT`/`WITH` query sources are preserved. `catalog_map` then renames the
+catalog of a table source, such as `{"lyft": "freenow"}` publishing
+`lyft.sales.orders` as `freenow.sales.orders`: keys match ignoring case, a source is
+renamed once, and `SELECT`/`WITH` sources are never rewritten. The result records the original
 and resolved source for every projected dataset so callers can show exactly what
 will be published.
 
