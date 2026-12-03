@@ -10,6 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import re
+from collections.abc import Mapping
 from contextvars import ContextVar
 from typing import Literal
 
@@ -102,6 +103,7 @@ def convert_cube_view_to_databricks_metric_view(
     expected_data_source: str | None = None,
     default_catalog: str | None = None,
     default_schema: str | None = None,
+    catalog_map: Mapping[str, str] | None = None,
 ) -> ConversionResult:
     """Convert one static Cube YAML view into Metric View YAML 1.1.
 
@@ -114,6 +116,11 @@ def convert_cube_view_to_databricks_metric_view(
     reported as a ``bridge`` issue: withheld when it is a segment or sits behind a
     join a Metric View cannot hold, dropped when it is a hierarchy or a dimension's
     custom granularities.
+
+    ``catalog_map`` renames the catalog of a table source, after ``default_catalog``
+    completes it: keys are source catalogs, matched ignoring case, and values the
+    catalogs to publish instead. A source is renamed once, and SELECT/WITH sources
+    are left as written.
     """
 
     projected, resolved_source, cube_issues, provenance = (
@@ -134,6 +141,7 @@ def convert_cube_view_to_databricks_metric_view(
         expected_data_source=expected_data_source,
         default_catalog=default_catalog,
         default_schema=default_schema,
+        catalog_map=catalog_map,
     )
     _add_source_columns(document, provenance.source_columns)
     normalized = OSIDocument.model_validate(document).to_osi_yaml()
@@ -240,8 +248,11 @@ def _resolve_dataset_sources(
     expected_data_source: str | None,
     default_catalog: str | None,
     default_schema: str | None,
+    catalog_map: Mapping[str, str] | None,
 ) -> tuple[DatasetSourceResolution, ...]:
     """Validate Cube datasource ownership and qualify physical table sources."""
+
+    catalogs = _parse_catalog_map(catalog_map)
 
     if expected_data_source is not None and (
         not isinstance(expected_data_source, str) or not expected_data_source.strip()
@@ -285,6 +296,7 @@ def _resolve_dataset_sources(
             dataset_name,
             default_catalog=default_catalog,
             default_schema=default_schema,
+            catalog_map=catalogs,
         )
         dataset["source"] = resolved_source
         resolutions.append(
@@ -319,6 +331,7 @@ def _qualify_table_source(
     *,
     default_catalog: str | None,
     default_schema: str | None,
+    catalog_map: Mapping[str, exp.Identifier] | None = None,
 ) -> str:
     """Complete a static table identifier without guessing missing namespaces."""
 
@@ -387,6 +400,7 @@ def _qualify_table_source(
         else:
             parts = [catalog, *parts]
 
+    parts[0] = (catalog_map or {}).get(parts[0].name.casefold(), parts[0])
     return ".".join(part.sql(dialect="databricks") for part in parts)
 
 
@@ -514,6 +528,43 @@ def _restore_converter_sources(metric_view_yaml: str, replacements: dict[str, st
             REPORT_FIX,
         )
     return dump_databricks_yaml(metric_view)
+
+
+def _parse_catalog_map(
+    catalog_map: Mapping[str, str] | None,
+) -> dict[str, exp.Identifier]:
+    """Parse each source catalog, case-folded, to the identifier that replaces it."""
+
+    parsed = {}
+    for key, value in (catalog_map or {}).items():
+        source = _parse_catalog_map_identifier(key, f"catalog_map key '{key}'")
+        target = _parse_catalog_map_identifier(value, f"catalog_map value '{value}'")
+        folded = source.name.casefold()
+        if folded in parsed:
+            raise Refusal(
+                RefusalCode.SOURCE_UNSUPPORTED,
+                f"catalog_map lists catalog '{source.name}' more than once, ignoring case",
+                f"Keep one catalog_map entry for catalog '{source.name}'.",
+            )
+        parsed[folded] = target
+    return parsed
+
+
+def _parse_catalog_map_identifier(value, option):
+    fix = f"Set {option} to one Databricks identifier; quote dots that are part of its name."
+    if not isinstance(value, str) or not value.strip():
+        raise Refusal(
+            RefusalCode.SOURCE_UNSUPPORTED, f"{option} must be a non-empty identifier", fix
+        )
+    try:
+        parts = list(parse_one(value.strip(), read="databricks", into=exp.Table).parts)
+    except SqlglotError as error:
+        raise Refusal(
+            RefusalCode.SOURCE_UNSUPPORTED, f"{option} is not a Databricks identifier", fix
+        ) from error
+    if len(parts) != 1 or not isinstance(parts[0], exp.Identifier) or not parts[0].name.strip():
+        raise Refusal(RefusalCode.SOURCE_UNSUPPORTED, f"{option} is not one identifier", fix)
+    return parts[0]
 
 
 def _parse_default_identifier(value, option, dataset_name):

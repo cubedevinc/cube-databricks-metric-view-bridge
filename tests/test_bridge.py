@@ -246,6 +246,94 @@ def test_default_catalog_must_be_one_non_empty_identifier(value):
         )
 
 
+def test_catalog_map_renames_the_catalog_of_every_joined_table_source():
+    model = _NESTED_MODEL.replace("main.sales.customers", "crm.sales.customers")
+
+    result = _convert(model, catalog_map={"MAIN": "freenow"})
+
+    metric_view = yaml.safe_load(result.metric_view_yaml)
+    assert metric_view["source"] == "freenow.sales.orders"
+    assert metric_view["joins"][0]["source"] == "crm.sales.customers"
+    assert metric_view["joins"][0]["joins"][0]["source"] == "freenow.sales.countries"
+    assert result.dataset_sources == (
+        DatasetSourceResolution("orders", "default", "main.sales.orders", "freenow.sales.orders"),
+        DatasetSourceResolution(
+            "customers", "default", "crm.sales.customers", "crm.sales.customers"
+        ),
+        DatasetSourceResolution(
+            "countries", "default", "main.sales.countries", "freenow.sales.countries"
+        ),
+    )
+
+
+def test_catalog_map_applies_after_default_catalog():
+    model = _NESTED_MODEL.replace("main.sales.", "sales.")
+
+    result = _convert(model, default_catalog="lyft", catalog_map={"lyft": "freenow"})
+
+    assert yaml.safe_load(result.metric_view_yaml)["source"] == "freenow.sales.orders"
+    assert result.dataset_sources[0] == DatasetSourceResolution(
+        "orders", "default", "sales.orders", "freenow.sales.orders"
+    )
+
+
+def test_catalog_map_leaves_query_sources_as_written():
+    model = _NESTED_MODEL.replace(
+        "sql_table: main.sales.orders",
+        "sql: SELECT * FROM main.sales.orders",
+    )
+
+    result = _convert(model, catalog_map={"main": "freenow"})
+
+    assert yaml.safe_load(result.metric_view_yaml)["source"] == "SELECT * FROM main.sales.orders"
+    assert result.dataset_sources[1].resolved_source == "freenow.sales.customers"
+
+
+def test_catalog_map_renames_a_source_once():
+    resolved = _qualify_table_source(
+        "a.s.t",
+        "t",
+        default_catalog=None,
+        default_schema=None,
+        catalog_map=bridge_module._parse_catalog_map({"a": "b", "b": "c"}),
+    )
+
+    assert resolved == "b.s.t"
+
+
+def test_catalog_map_keeps_quoted_identifiers():
+    model = _NESTED_MODEL
+    for table in ("orders", "customers", "countries"):
+        model = model.replace(
+            f"sql_table: main.sales.{table}",
+            f"sql_table: '`lyft.prod`.sales.{table}'",
+        )
+
+    result = _convert(model, catalog_map={"`LYFT.prod`": "`free.now`"})
+
+    metric_view = yaml.safe_load(result.metric_view_yaml)
+    assert metric_view["source"] == "`free.now`.sales.orders"
+    assert metric_view["joins"][0]["joins"][0]["source"] == "`free.now`.sales.countries"
+
+
+@pytest.mark.parametrize(
+    "catalog_map, message",
+    [
+        ({"lyft.prod": "freenow"}, "catalog_map key 'lyft.prod' is not one identifier"),
+        ({"lyft": ""}, "catalog_map value '' must be a non-empty identifier"),
+        ({"lyft": "free now"}, "catalog_map value 'free now' is not"),
+        ({"lyft": None}, "catalog_map value 'None' must be a non-empty identifier"),
+        ({"lyft": "a", "LYFT": "b"}, "lists catalog 'LYFT' more than once"),
+    ],
+)
+def test_catalog_map_entries_must_be_distinct_single_identifiers(catalog_map, message):
+    with pytest.raises(ConversionError, match=message) as error:
+        _convert(catalog_map=catalog_map)
+
+    assert error.value.code == "CUBE_SOURCE_UNSUPPORTED"
+    assert error.value.fix.endswith(".")
+
+
 def test_nested_computed_dimension_uses_full_metric_view_join_path():
     result = _convert()
     metric_view = yaml.safe_load(result.metric_view_yaml)

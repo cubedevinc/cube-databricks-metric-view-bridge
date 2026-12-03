@@ -102,11 +102,15 @@ views:
 """
 
     metric_view = _convert(model, default_catalog="main", default_schema="sales")
+    renamed = _convert(
+        model, default_catalog="main", default_schema="sales", catalog_map={"main": "freenow"}
+    )
 
     assert metric_view["source"] == (
         "SELECT *, size(filter(`orders`.tags, t -> t <> '')) AS __cube_dmv_column_0__ "
         "FROM main.sales.orders AS `orders`"
     )
+    assert renamed["source"] == metric_view["source"].replace("main.", "freenow.")
     assert _expressions(metric_view)["tag_count"] == "source.__cube_dmv_column_0__"
 
 
