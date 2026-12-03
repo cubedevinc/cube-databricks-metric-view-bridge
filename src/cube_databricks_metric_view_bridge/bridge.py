@@ -118,9 +118,9 @@ def convert_cube_view_to_databricks_metric_view(
     custom granularities.
 
     ``catalog_map`` renames the catalog of a table source, after ``default_catalog``
-    completes it: keys are source catalogs, matched ignoring case, and values the
-    catalogs to publish instead. A source is renamed once, and SELECT/WITH sources
-    are left as written.
+    completes it, and of every three-part table a SELECT/WITH source, a computed
+    dimension or a measure reads: keys are source catalogs, matched ignoring case, and values the
+    catalogs to publish instead. Each catalog is renamed once.
     """
 
     projected, resolved_source, cube_issues, provenance = (
@@ -135,15 +135,16 @@ def convert_cube_view_to_databricks_metric_view(
         )
     )
     document = yaml.safe_load(projected)
+    catalogs = _parse_catalog_map(catalog_map)
     dataset_sources = _resolve_dataset_sources(
         document,
         provenance.dataset_data_sources,
         expected_data_source=expected_data_source,
         default_catalog=default_catalog,
         default_schema=default_schema,
-        catalog_map=catalog_map,
+        catalog_map=catalogs,
     )
-    _add_source_columns(document, provenance.source_columns)
+    _add_source_columns(document, provenance.source_columns, catalogs)
     normalized = OSIDocument.model_validate(document).to_osi_yaml()
     converter_input, converter_sources, source_datasets = _mask_converter_sources(normalized)
 
@@ -179,6 +180,7 @@ def convert_cube_view_to_databricks_metric_view(
         provenance.dataset_markers,
     )
     metric_view_yaml = _order_shadowing_dimensions(metric_view_yaml)
+    metric_view_yaml = _rename_expression_catalogs(metric_view_yaml, catalogs)
     _validate_public_surface(normalized, metric_view_yaml)
     unhandled_warnings = [
         message
@@ -248,11 +250,9 @@ def _resolve_dataset_sources(
     expected_data_source: str | None,
     default_catalog: str | None,
     default_schema: str | None,
-    catalog_map: Mapping[str, str] | None,
+    catalog_map: Mapping[str, exp.Identifier],
 ) -> tuple[DatasetSourceResolution, ...]:
     """Validate Cube datasource ownership and qualify physical table sources."""
-
-    catalogs = _parse_catalog_map(catalog_map)
 
     if expected_data_source is not None and (
         not isinstance(expected_data_source, str) or not expected_data_source.strip()
@@ -296,7 +296,7 @@ def _resolve_dataset_sources(
             dataset_name,
             default_catalog=default_catalog,
             default_schema=default_schema,
-            catalog_map=catalogs,
+            catalog_map=catalog_map,
         )
         dataset["source"] = resolved_source
         resolutions.append(
@@ -311,7 +311,9 @@ def _resolve_dataset_sources(
 
 
 def _add_source_columns(
-    document: dict, source_columns: dict[str, tuple[str, dict[str, str]]]
+    document: dict,
+    source_columns: dict[str, tuple[str, dict[str, str]]],
+    catalog_map: Mapping[str, exp.Identifier],
 ) -> None:
     """Compute each dataset's source columns over its table, aliased as Cube aliases it."""
 
@@ -321,7 +323,11 @@ def _add_source_columns(
         alias, columns = source_columns[dataset["name"]]
         source = dataset["source"]
         relation = f"({source})" if re.match(r"(?i)(select|with)\b", source) else source
-        computed = ", ".join(f"{sql} AS {column}" for column, sql in columns.items())
+        owner = f"a computed dimension of cube '{dataset['name']}'"
+        computed = ", ".join(
+            f"{_rename_catalogs(sql, catalog_map, owner)} AS {column}"
+            for column, sql in columns.items()
+        )
         dataset["source"] = f"SELECT *, {computed} FROM {relation} AS {alias}"
 
 
@@ -336,7 +342,7 @@ def _qualify_table_source(
     """Complete a static table identifier without guessing missing namespaces."""
 
     if re.match(r"(?i)(select|with)\b", source):
-        return source
+        return _rename_catalogs(source, catalog_map or {}, f"cube '{dataset_name}'")
     try:
         tokens = Dialect.get_or_raise("databricks").tokenize(source)
         table = parse_one(source, read="databricks", into=exp.Table)
@@ -527,6 +533,69 @@ def _restore_converter_sources(metric_view_yaml: str, replacements: dict[str, st
             "Databricks converter did not preserve every projected dataset source",
             REPORT_FIX,
         )
+    return dump_databricks_yaml(metric_view)
+
+
+def _rename_catalogs(sql: str, catalog_map: Mapping[str, exp.Identifier], owner: str) -> str:
+    """Rename the mapped catalog of each table ``sql`` reads, leaving every other byte as written.
+
+    The parse only locates catalog identifiers: regenerating customer SQL rewrites
+    what Databricks validated, so each renamed identifier is spliced into the text.
+    """
+
+    folded = sql.casefold()
+    mentioned = [
+        name for name in catalog_map if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", folded)
+    ]
+    if not mentioned:
+        return sql
+    unrenamable = Refusal(
+        RefusalCode.SOURCE_UNSUPPORTED,
+        f"catalog_map maps catalog '{mentioned[0]}', but the bridge cannot locate the tables "
+        f"in the SQL of {owner} to rename it",
+        f"Write each table in the SQL of {owner} as catalog.schema.table in a plain SELECT, "
+        "or as schema.table to read the published catalog.",
+    )
+    try:
+        statements = Dialect.get_or_raise("databricks").parse(sql)
+    except SqlglotError as error:
+        raise unrenamable from error
+
+    splices = []
+    for statement in filter(None, statements):
+        # IDENTIFIER('lyft.s.t') names its table in a string the parse cannot rename.
+        if any(call.name.casefold() == "identifier" for call in statement.find_all(exp.Anonymous)):
+            raise unrenamable
+        for table in statement.find_all(exp.Table):
+            catalog = table.args.get("catalog")
+            if not isinstance(catalog, exp.Identifier):
+                continue
+            target = catalog_map.get(catalog.name.casefold())
+            if target is None:
+                continue
+            start, end = catalog.meta.get("start"), catalog.meta.get("end")
+            if start is None or end is None or sql[start : end + 1] != catalog.sql("databricks"):
+                raise unrenamable
+            splices.append((start, end, target.sql("databricks")))
+    for start, end, text in sorted(splices, reverse=True):
+        sql = f"{sql[:start]}{text}{sql[end + 1 :]}"
+    return sql
+
+
+def _rename_expression_catalogs(
+    metric_view_yaml: str, catalog_map: Mapping[str, exp.Identifier]
+) -> str:
+    """Rename mapped catalogs of the tables a measure or dimension subquery reads."""
+
+    if not catalog_map:
+        return metric_view_yaml
+    metric_view = load_databricks_yaml(metric_view_yaml)
+    for collection, kind in (("measures", "measure"), ("dimensions", "dimension")):
+        for item in metric_view.get(collection) or []:
+            if isinstance(item.get("expr"), str):
+                item["expr"] = _rename_catalogs(
+                    item["expr"], catalog_map, f"{kind} '{item['name']}'"
+                )
     return dump_databricks_yaml(metric_view)
 
 
