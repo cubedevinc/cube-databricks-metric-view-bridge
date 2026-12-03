@@ -323,7 +323,7 @@ def _add_source_columns(
         alias, columns = source_columns[dataset["name"]]
         source = dataset["source"]
         relation = f"({source})" if re.match(r"(?i)(select|with)\b", source) else source
-        owner = f"cube '{dataset['name']}'"
+        owner = f"a computed dimension of cube '{dataset['name']}'"
         computed = ", ".join(
             f"{_rename_catalogs(sql, catalog_map, owner)} AS {column}"
             for column, sql in columns.items()
@@ -592,9 +592,10 @@ def _rename_expression_catalogs(
     metric_view = load_databricks_yaml(metric_view_yaml)
     for collection, kind in (("measures", "measure"), ("dimensions", "dimension")):
         for item in metric_view.get(collection) or []:
-            item["expr"] = _rename_catalogs(
-                str(item["expr"]), catalog_map, f"{kind} '{item['name']}'"
-            )
+            if isinstance(item.get("expr"), str):
+                item["expr"] = _rename_catalogs(
+                    item["expr"], catalog_map, f"{kind} '{item['name']}'"
+                )
     return dump_databricks_yaml(metric_view)
 
 
