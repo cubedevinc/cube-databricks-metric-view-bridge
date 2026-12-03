@@ -6,6 +6,7 @@
 """End-to-end contract tests for the Cube-owned bridge boundary."""
 
 import dataclasses
+import json
 import re
 import threading
 import warnings
@@ -277,16 +278,105 @@ def test_catalog_map_applies_after_default_catalog():
     )
 
 
-def test_catalog_map_leaves_query_sources_as_written():
-    model = _NESTED_MODEL.replace(
-        "sql_table: main.sales.orders",
-        "sql: SELECT * FROM main.sales.orders",
+def _with_sql(model, table, sql):
+    return model.replace(f"sql_table: main.sales.{table}", f"sql: {json.dumps(sql)}")
+
+
+def test_catalog_map_renames_only_the_catalogs_of_a_query_source():
+    sql = (
+        "SELECT o.id, o.customer_id FROM lyft.sales.orders o\n"
+        "JOIN `LYFT`.sales.users lyft ON o.id = lyft.id -- lyft.sales.users\n"
+        "JOIN sales.lyft s ON s.id = o.id WHERE o.note <> 'lyft.sales.orders'"
+    )
+    model = _with_sql(_NESTED_MODEL, "orders", sql)
+
+    result = _convert(model, catalog_map={"lyft": "freenow"})
+
+    renamed = (
+        "SELECT o.id, o.customer_id FROM freenow.sales.orders o\n"
+        "JOIN freenow.sales.users lyft ON o.id = lyft.id -- lyft.sales.users\n"
+        "JOIN sales.lyft s ON s.id = o.id WHERE o.note <> 'lyft.sales.orders'"
+    )
+    assert yaml.safe_load(result.metric_view_yaml)["source"] == renamed
+    assert result.dataset_sources[0] == DatasetSourceResolution("orders", "default", sql, renamed)
+
+
+def test_catalog_map_renames_tables_inside_a_joined_cube_cte():
+    sql = "WITH lyft AS (SELECT * FROM lyft.sales.customers) SELECT * FROM lyft"
+    model = _with_sql(_NESTED_MODEL, "customers", sql)
+
+    result = _convert(model, catalog_map={"LYFT": "freenow"})
+
+    renamed = "WITH lyft AS (SELECT * FROM freenow.sales.customers) SELECT * FROM lyft"
+    assert yaml.safe_load(result.metric_view_yaml)["joins"][0]["source"] == renamed
+    assert result.dataset_sources[1] == DatasetSourceResolution(
+        "customers", "default", sql, renamed
     )
 
-    result = _convert(model, catalog_map={"main": "freenow"})
 
-    assert yaml.safe_load(result.metric_view_yaml)["source"] == "SELECT * FROM main.sales.orders"
-    assert result.dataset_sources[1].resolved_source == "freenow.sales.customers"
+def test_catalog_map_renames_each_query_catalog_once_and_passes_others_through():
+    catalogs = bridge_module._parse_catalog_map({"a": "b", "b": "`c.d`"})
+    sql = "SELECT 'é', a.s.t.id FROM a.s.t JOIN `B`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
+
+    assert bridge_module._rename_catalogs(sql, catalogs, "t") == (
+        "SELECT 'é', b.s.t.id FROM b.s.t JOIN `c.d`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
+    )
+
+
+@pytest.mark.parametrize("catalog_map", [None, {}, {"other": "freenow"}])
+def test_catalog_map_without_a_matching_entry_leaves_query_sources_byte_identical(catalog_map):
+    sql = "SELECT  *\nFROM lyft.sales.orders   AS o /* keep */ TIMESTAMP AS OF '2026-01-01'"
+    model = _with_sql(_NESTED_MODEL, "orders", sql)
+
+    result = _convert(model, catalog_map=catalog_map)
+
+    assert yaml.safe_load(result.metric_view_yaml)["source"] == sql
+    assert result.metric_view_yaml == _convert(model).metric_view_yaml
+
+
+def test_catalog_map_renames_tables_a_computed_dimension_reads():
+    model = """
+cubes:
+  - name: subs
+    sql_table: lyft.sales.subs
+    dimensions:
+      - {name: id, sql: id, type: number, primary_key: true}
+      - name: entitled
+        sql: "(SELECT COUNT(*) FROM lyft.sales.entitlements e WHERE e.sub_id = {CUBE}.id)"
+        type: number
+views:
+  - name: sales
+    cubes:
+      - {join_path: subs, includes: [entitled]}
+"""
+
+    result = _convert(model, catalog_map={"lyft": "freenow", "freenow": "other"})
+
+    assert yaml.safe_load(result.metric_view_yaml)["source"] == (
+        "SELECT *, (SELECT COUNT(*) FROM freenow.sales.entitlements e WHERE e.sub_id = "
+        "`subs`.id) AS __cube_dmv_column_0__ FROM freenow.sales.subs AS `subs`"
+    )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM lyft.sales.orders QUALIFY",
+        "SELECT * FROM IDENTIFIER('lyft.sales.orders')",
+    ],
+)
+def test_catalog_map_refuses_a_query_whose_tables_it_cannot_locate(sql):
+    catalogs = bridge_module._parse_catalog_map({"lyft": "freenow"})
+
+    with pytest.raises(ConversionError, match="cannot locate the tables") as error:
+        bridge_module._rename_catalogs(sql, catalogs, "orders")
+
+    assert error.value.code == "CUBE_SOURCE_UNSUPPORTED"
+    assert "cube 'orders'" in error.value.fix
+    assert bridge_module._rename_catalogs(sql, {}, "orders") == sql
+    assert bridge_module._rename_catalogs(sql.replace("lyft", "crm"), catalogs, "o") == (
+        sql.replace("lyft", "crm")
+    )
 
 
 def test_catalog_map_renames_a_source_once():
