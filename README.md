@@ -171,7 +171,7 @@ table sources additionally require `default_schema`. Already-qualified sources
 and `SELECT`/`WITH` query sources are preserved. `catalog_map` then renames the
 catalog of a table source, such as `{"lyft": "freenow"}` publishing
 `lyft.sales.orders` as `freenow.sales.orders`: keys match ignoring case, and each
-catalog is renamed once. In a `SELECT`/`WITH` source or a computed dimension's SQL, only
+catalog is renamed once. In a `SELECT`/`WITH` source, a computed dimension or a measure, only
 the catalog of each three-part table is renamed and every other character stays as
 written; SQL whose tables the bridge cannot locate, such as `IDENTIFIER('lyft.s.t')`,
 is refused when it mentions a mapped catalog. The result records the original

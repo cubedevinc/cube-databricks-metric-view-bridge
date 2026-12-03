@@ -316,10 +316,22 @@ def test_catalog_map_renames_tables_inside_a_joined_cube_cte():
 
 def test_catalog_map_renames_each_query_catalog_once_and_passes_others_through():
     catalogs = bridge_module._parse_catalog_map({"a": "b", "b": "`c.d`"})
-    sql = "SELECT 'é', a.s.t.id FROM a.s.t JOIN `B`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
+    sql = "SELECT 'é', a.x.y.z FROM a.s.t a JOIN `B`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
 
-    assert bridge_module._rename_catalogs(sql, catalogs, "t") == (
-        "SELECT 'é', b.s.t.id FROM b.s.t JOIN `c.d`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
+    # a.x.y.z reads struct fields of alias a, so only table catalogs are renamed.
+    assert bridge_module._rename_catalogs(sql, catalogs, "cube 't'") == (
+        "SELECT 'é', a.x.y.z FROM b.s.t a JOIN `c.d`.s.u ON 1 = 1 JOIN crm.s.v JOIN w ON 1 = 1"
+    )
+
+
+def test_catalog_map_matches_query_catalogs_ignoring_case_as_table_sources_do():
+    catalogs = bridge_module._parse_catalog_map({"Straße": "freenow"})
+
+    assert bridge_module._rename_catalogs("SELECT * FROM STRASSE.s.t", catalogs, "c") == (
+        "SELECT * FROM freenow.s.t"
+    )
+    assert bridge_module._rename_catalogs("SELECT * FROM Straße.s.t", catalogs, "c") == (
+        "SELECT * FROM freenow.s.t"
     )
 
 
@@ -334,7 +346,7 @@ def test_catalog_map_without_a_matching_entry_leaves_query_sources_byte_identica
     assert result.metric_view_yaml == _convert(model).metric_view_yaml
 
 
-def test_catalog_map_renames_tables_a_computed_dimension_reads():
+def test_catalog_map_renames_tables_computed_members_read():
     model = """
 cubes:
   - name: subs
@@ -344,18 +356,25 @@ cubes:
       - name: entitled
         sql: "(SELECT COUNT(*) FROM lyft.sales.entitlements e WHERE e.sub_id = {CUBE}.id)"
         type: number
+    measures:
+      - name: vip_count
+        sql: "CASE WHEN {CUBE}.id IN (SELECT id FROM lyft.sales.vip) THEN 1 END"
+        type: count
 views:
   - name: sales
     cubes:
-      - {join_path: subs, includes: [entitled]}
+      - {join_path: subs, includes: [entitled, vip_count]}
 """
 
     result = _convert(model, catalog_map={"lyft": "freenow", "freenow": "other"})
 
-    assert yaml.safe_load(result.metric_view_yaml)["source"] == (
+    metric_view = yaml.safe_load(result.metric_view_yaml)
+    assert metric_view["source"] == (
         "SELECT *, (SELECT COUNT(*) FROM freenow.sales.entitlements e WHERE e.sub_id = "
         "`subs`.id) AS __cube_dmv_column_0__ FROM freenow.sales.subs AS `subs`"
     )
+    (measure,) = metric_view["measures"]
+    assert "(SELECT id FROM freenow.sales.vip)" in measure["expr"]
 
 
 @pytest.mark.parametrize(
@@ -369,11 +388,11 @@ def test_catalog_map_refuses_a_query_whose_tables_it_cannot_locate(sql):
     catalogs = bridge_module._parse_catalog_map({"lyft": "freenow"})
 
     with pytest.raises(ConversionError, match="cannot locate the tables") as error:
-        bridge_module._rename_catalogs(sql, catalogs, "orders")
+        bridge_module._rename_catalogs(sql, catalogs, "cube 'orders'")
 
     assert error.value.code == "CUBE_SOURCE_UNSUPPORTED"
-    assert "cube 'orders'" in error.value.fix
-    assert bridge_module._rename_catalogs(sql, {}, "orders") == sql
+    assert error.value.fix.startswith("Write each table in the SQL of cube 'orders' as")
+    assert bridge_module._rename_catalogs(sql, {}, "cube 'orders'") == sql
     assert bridge_module._rename_catalogs(sql.replace("lyft", "crm"), catalogs, "o") == (
         sql.replace("lyft", "crm")
     )
